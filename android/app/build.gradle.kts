@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "com.drivesync.drive_sync"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
