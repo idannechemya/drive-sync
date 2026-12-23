@@ -1,0 +1,64 @@
+name: Build Android & Windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+
+  build-android:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - run: flutter pub get
+      - run: flutter build apk --release
+      - name: Print APK SHA-1 fingerprint for Android OAuth Client ID
+        run: |
+          SHA1=$(keytool -printcert -jarfile build/app/outputs/flutter-apk/app-release.apk | grep -m1 "SHA1:" | awk '{print $2}')
+          echo "Android APK SHA-1: $SHA1"
+          {
+            echo "## Android APK Signing Info"
+            echo ""
+            echo "- **Package name:** \`com.drivesync.drive_sync\`"
+            echo "- **SHA-1 fingerprint:** \`$SHA1\`"
+            echo ""
+            echo "Add this package name and SHA-1 under **Google Cloud Console → Google Auth Platform → Clients → Create client → Android**."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drivesync-android-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+
+  build-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - run: flutter pub get
+      - run: flutter build windows --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drivesync-windows-x64
+          path: build/windows/x64/runner/Release/
