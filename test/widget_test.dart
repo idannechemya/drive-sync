@@ -63,7 +63,7 @@ class _AlwaysGrantedPermissions extends StoragePermissionService {
   const _AlwaysGrantedPermissions();
 
   @override
-  Future<bool> hasFolderAccess() async => true;
+  Future<bool> hasFolderAccess({String? folderPath}) async => true;
 
   @override
   Future<bool> requestFolderAccess() async => true;
@@ -79,6 +79,7 @@ class _FakeLocalFsService extends LocalFsService {
   @override
   Future<Map<String, FileEntry>> scanDirectory(
     String rootPath, {
+    List<String> ignorePatterns = const <String>[],
     bool Function(String relativePath)? shouldIgnore,
     void Function(String status)? onStatus,
   }) async {

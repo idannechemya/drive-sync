@@ -6,22 +6,45 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
 import '../../models/file_entry.dart';
+import 'android_saf_service.dart';
 import 'ignore_matcher.dart';
 
-/// Local filesystem operations with POSIX path normalization, streaming MD5,
-/// and atomic file writes (safe on both Android and Windows).
+/// Unified local storage service supporting direct `dart:io` filesystem access
+/// (Windows / tests) and Android Storage Access Framework (`content://` tree
+/// URIs) transparently.
 class LocalFsService {
-  const LocalFsService();
+  const LocalFsService({AndroidSafBridge? safBridge})
+      : _saf = safBridge ?? const AndroidSafBridge();
+
+  final AndroidSafBridge _saf;
+
+  static bool isSafUri(String rootPath) => rootPath.startsWith('content://');
 
   /// Recursively scans [rootPath] and computes streaming MD5 checksums for files.
   Future<Map<String, FileEntry>> scanDirectory(
     String rootPath, {
+    List<String> ignorePatterns = const <String>[],
     bool Function(String relativePath)? shouldIgnore,
     void Function(String status)? onStatus,
   }) async {
+    if (isSafUri(rootPath)) {
+      onStatus?.call('Scanning Android folder via SAF...');
+      final entries = await _saf.scanTree(
+        rootPath,
+        ignorePatterns: ignorePatterns,
+      );
+      if (shouldIgnore != null) {
+        entries.removeWhere((relPath, _) => shouldIgnore(relPath));
+      }
+      return entries;
+    }
+
     final rootDir = Directory(rootPath);
     if (!await rootDir.exists()) {
-      throw FileSystemException('Selected local folder does not exist.', rootPath);
+      throw FileSystemException(
+        'Selected local folder does not exist.',
+        rootPath,
+      );
     }
 
     final normalizedRoot = p.normalize(rootDir.path);
@@ -61,7 +84,6 @@ class LocalFsService {
             modifiedTime: stat.modified.toUtc(),
           );
         }
-        // Symlinks and special sockets/pipes are skipped intentionally.
       }
     }
 
@@ -91,19 +113,76 @@ class LocalFsService {
     return fullPath;
   }
 
+  /// Provides a readable [File] for uploading to Drive. On Windows this points
+  /// directly to the file on disk; on Android SAF it stages to app cache and
+  /// cleans up automatically when [action] finishes.
+  Future<T> withReadableFile<T>(
+    String rootPath,
+    String relativePath,
+    Future<T> Function(File file) action,
+  ) async {
+    if (!isSafUri(rootPath)) {
+      return action(File(resolvePath(rootPath, relativePath)));
+    }
+
+    final tempFile = _createTempFile('up');
+    try {
+      await _saf.copyFromTreeToTemp(
+        treeUri: rootPath,
+        relativePath: relativePath,
+        destPath: tempFile.path,
+      );
+      return await action(tempFile);
+    } finally {
+      if (await tempFile.exists()) {
+        try {
+          await tempFile.delete();
+        } catch (_) {}
+      }
+    }
+  }
+
   Future<void> ensureDirectory(String rootPath, String relativePath) async {
+    if (isSafUri(rootPath)) {
+      await _saf.createDir(rootPath, relativePath);
+      return;
+    }
     final fullPath = resolvePath(rootPath, relativePath);
     await Directory(fullPath).create(recursive: true);
   }
 
-  /// Downloads into a sibling temporary file first, then atomically replaces
-  /// the destination so interrupted downloads never corrupt existing files.
+  /// Downloads into a temporary file first, then atomically commits to target.
   Future<void> writeAtomically({
     required String rootPath,
     required String relativePath,
     required Future<void> Function(IOSink sink) writeToSink,
     DateTime? modifiedTime,
   }) async {
+    if (isSafUri(rootPath)) {
+      final tempFile = _createTempFile('dl');
+      final sink = tempFile.openWrite();
+      try {
+        await writeToSink(sink);
+        await sink.flush();
+        await sink.close();
+        await _saf.writeFileToTree(
+          treeUri: rootPath,
+          relativePath: relativePath,
+          srcPath: tempFile.path,
+        );
+      } finally {
+        try {
+          await sink.close();
+        } catch (_) {}
+        if (await tempFile.exists()) {
+          try {
+            await tempFile.delete();
+          } catch (_) {}
+        }
+      }
+      return;
+    }
+
     final targetPath = resolvePath(rootPath, relativePath);
     final parentDir = Directory(p.dirname(targetPath));
     if (!await parentDir.exists()) {
@@ -111,7 +190,8 @@ class LocalFsService {
     }
 
     final rand = Random.secure().nextInt(1 << 30);
-    final tempName = '${IgnoreMatcher.tempPrefix}${DateTime.now().microsecondsSinceEpoch}_$rand';
+    final tempName =
+        '${IgnoreMatcher.tempPrefix}${DateTime.now().microsecondsSinceEpoch}_$rand';
     final tempFile = File(p.join(parentDir.path, tempName));
 
     final sink = tempFile.openWrite();
@@ -122,7 +202,6 @@ class LocalFsService {
 
       final targetFile = File(targetPath);
       if (await targetFile.exists()) {
-        // On Windows, File.rename fails if the target already exists unless removed first.
         await targetFile.delete();
       }
       await tempFile.rename(targetPath);
@@ -130,9 +209,7 @@ class LocalFsService {
       if (modifiedTime != null) {
         try {
           await File(targetPath).setLastModified(modifiedTime.toLocal());
-        } catch (_) {
-          // Some Android storage mounts disallow setting mtime; non-fatal.
-        }
+        } catch (_) {}
       }
     } catch (_) {
       try {
@@ -148,6 +225,10 @@ class LocalFsService {
   }
 
   Future<void> deleteFile(String rootPath, String relativePath) async {
+    if (isSafUri(rootPath)) {
+      await _saf.deletePath(rootPath, relativePath);
+      return;
+    }
     final fullPath = resolvePath(rootPath, relativePath);
     final file = File(fullPath);
     if (await file.exists()) {
@@ -156,6 +237,10 @@ class LocalFsService {
   }
 
   Future<void> deleteDirectory(String rootPath, String relativePath) async {
+    if (isSafUri(rootPath)) {
+      await _saf.deletePath(rootPath, relativePath);
+      return;
+    }
     final fullPath = resolvePath(rootPath, relativePath);
     final dir = Directory(fullPath);
     if (await dir.exists()) {
@@ -166,6 +251,13 @@ class LocalFsService {
         await dir.delete(recursive: true);
       }
     }
+  }
+
+  File _createTempFile(String tag) {
+    final rand = Random.secure().nextInt(1 << 30);
+    final name =
+        '${IgnoreMatcher.tempPrefix}${tag}_${DateTime.now().microsecondsSinceEpoch}_$rand';
+    return File(p.join(Directory.systemTemp.path, name));
   }
 
   String _toPosixRelative(String relativeNativePath) {

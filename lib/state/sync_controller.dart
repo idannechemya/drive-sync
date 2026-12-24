@@ -11,6 +11,7 @@ import '../services/auth/auth_service.dart';
 import '../services/auth/platform_auth_factory.dart';
 import '../services/drive/drive_service.dart';
 import '../services/drive/google_drive_service.dart';
+import '../services/local/android_saf_service.dart';
 import '../services/local/ignore_matcher.dart';
 import '../services/local/local_fs_service.dart';
 import '../services/local/permission_service.dart';
@@ -29,13 +30,19 @@ class SyncController extends ChangeNotifier {
     SettingsService? settingsService,
     GoogleAuthService? authService,
     LocalFsService? localFs,
+    AndroidSafBridge? safBridge,
     StoragePermissionService? permissionService,
     MirrorDiffEngine? diffEngine,
     DriveServiceFactory? driveServiceFactory,
   })  : _settingsService = settingsService ?? SettingsService(),
         _authServiceOverride = authService,
-        _localFs = localFs ?? const LocalFsService(),
-        _permissionService = permissionService ?? const StoragePermissionService(),
+        _safBridge = safBridge ?? const AndroidSafBridge(),
+        _localFs = localFs ??
+            LocalFsService(safBridge: safBridge ?? const AndroidSafBridge()),
+        _permissionService = permissionService ??
+            StoragePermissionService(
+              safBridge: safBridge ?? const AndroidSafBridge(),
+            ),
         _diffEngine = diffEngine ?? const MirrorDiffEngine(),
         _driveServiceFactory = driveServiceFactory ?? _defaultDriveFactory;
 
@@ -47,6 +54,7 @@ class SyncController extends ChangeNotifier {
 
   final SettingsService _settingsService;
   final GoogleAuthService? _authServiceOverride;
+  final AndroidSafBridge _safBridge;
   final LocalFsService _localFs;
   final StoragePermissionService _permissionService;
   final MirrorDiffEngine _diffEngine;
@@ -85,7 +93,11 @@ class SyncController extends ChangeNotifier {
       isDesktopPlatform && _config.desktopClientId.trim().isEmpty;
 
   bool get canSync =>
-      isSignedIn && _config.isReadyToSync && !_progress.isBusy && !_authBusy;
+      isSignedIn &&
+      _config.isReadyToSync &&
+      _hasStoragePermission &&
+      !_progress.isBusy &&
+      !_authBusy;
 
   Future<void> initialize() async {
     try {
@@ -97,7 +109,9 @@ class SyncController extends ChangeNotifier {
             androidServerClientId: _config.androidServerClientId,
           );
 
-      _hasStoragePermission = await _permissionService.hasFolderAccess();
+      _hasStoragePermission = await _permissionService.hasFolderAccess(
+        folderPath: _config.localFolderPath,
+      );
 
       final restored = await _authService!.restoreSession();
       if (restored != null) {
@@ -172,25 +186,13 @@ class SyncController extends ChangeNotifier {
     }
   }
 
-  Future<bool> ensureStoragePermission() async {
-    _hasStoragePermission = await _permissionService.requestFolderAccess();
-    notifyListeners();
-    return _hasStoragePermission;
-  }
-
-  Future<void> openStorageSettings() async {
-    await _permissionService.openSystemSettings();
-  }
-
   Future<void> pickLocalFolder() async {
     _errorBanner = null;
     try {
-      final granted = await ensureStoragePermission();
-      if (!granted) {
-        _errorBanner =
-            'Storage permission is needed on Android to access your sync folder. '
-            'Grant "All files access" in Android Settings.';
-        notifyListeners();
+      if (!kIsWeb && Platform.isAndroid) {
+        final picked = await _safBridge.pickTree();
+        if (picked == null) return;
+        await setLocalFolder(picked.uri, label: picked.label);
         return;
       }
 
@@ -203,8 +205,7 @@ class SyncController extends ChangeNotifier {
       final resolvedPath = resolvePickedDirectoryUri(pickedUri);
       if (resolvedPath == null || resolvedPath.trim().isEmpty) {
         _errorBanner =
-            'Could not resolve a local folder path from the selected location ($pickedUri). '
-            'Please pick a folder on internal storage or SD card.';
+            'Could not resolve a local folder path from the selected location ($pickedUri).';
         notifyListeners();
         return;
       }
@@ -217,17 +218,14 @@ class SyncController extends ChangeNotifier {
   }
 
   /// Resolves a [Uri] returned by `FilePicker.pickDirectory()` to a local
-  /// filesystem path on both Windows (`file://`) and Android (`content://`
-  /// external storage tree URIs).
+  /// filesystem path on desktop (`file://`) or external storage tree URIs.
   static String? resolvePickedDirectoryUri(Uri uri) {
     if (uri.scheme == 'file') {
       return uri.toFilePath();
     }
     if (uri.scheme == 'content') {
-      // Android SAF external storage tree URI example:
-      // content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FSync
       final decodedPath = Uri.decodeComponent(uri.path);
-      final treeMarker = '/tree/';
+      const treeMarker = '/tree/';
       final idx = decodedPath.indexOf(treeMarker);
       if (idx != -1) {
         final docId = decodedPath.substring(idx + treeMarker.length);
@@ -245,8 +243,15 @@ class SyncController extends ChangeNotifier {
     return null;
   }
 
-  Future<void> setLocalFolder(String path) async {
-    _config = _config.copyWith(localFolderPath: path.trim());
+  Future<void> setLocalFolder(String path, {String? label}) async {
+    final trimmed = path.trim();
+    _config = _config.copyWith(
+      localFolderPath: trimmed,
+      localFolderLabel: label ?? trimmed,
+    );
+    _hasStoragePermission = await _permissionService.hasFolderAccess(
+      folderPath: trimmed,
+    );
     await _settingsService.save(_config);
     notifyListeners();
   }
@@ -317,10 +322,12 @@ class SyncController extends ChangeNotifier {
     _errorBanner = null;
     _pendingPlan = null;
 
-    final granted = await ensureStoragePermission();
-    if (!granted) {
+    _hasStoragePermission = await _permissionService.hasFolderAccess(
+      folderPath: _config.localFolderPath,
+    );
+    if (!_hasStoragePermission) {
       _errorBanner =
-          'Storage permission is required before scanning the local folder.';
+          'Folder access expired or needs re-selecting. Tap "Change" on Local Folder and choose your sync folder again.';
       notifyListeners();
       return null;
     }
@@ -337,6 +344,7 @@ class SyncController extends ChangeNotifier {
 
       final localEntries = await _localFs.scanDirectory(
         _config.localFolderPath!,
+        ignorePatterns: _config.ignorePatterns,
         shouldIgnore: matcher.shouldIgnore,
         onStatus: (status) {
           _progress = _progress.copyWith(statusMessage: status);

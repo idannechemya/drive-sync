@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import '../../models/file_entry.dart';
 import '../../models/sync_plan.dart';
 import '../../models/sync_progress.dart';
@@ -204,11 +202,14 @@ class SyncExecutor {
           parentPath,
           driveFolderIds,
         );
-        final localFile = File(localFs.resolvePath(localRootPath, action.relativePath));
-        await driveService.uploadNewFile(
-          localFile: localFile,
-          fileName: _nameOf(action.relativePath),
-          parentFolderId: parentId,
+        await localFs.withReadableFile(
+          localRootPath,
+          action.relativePath,
+          (localFile) => driveService.uploadNewFile(
+            localFile: localFile,
+            fileName: _nameOf(action.relativePath),
+            parentFolderId: parentId,
+          ),
         );
 
       case SyncActionType.updateFile:
@@ -216,10 +217,13 @@ class SyncExecutor {
         if (targetId == null) {
           throw StateError('Missing target Drive ID for ${action.relativePath}');
         }
-        final localFile = File(localFs.resolvePath(localRootPath, action.relativePath));
-        await driveService.updateFile(
-          fileId: targetId,
-          localFile: localFile,
+        await localFs.withReadableFile(
+          localRootPath,
+          action.relativePath,
+          (localFile) => driveService.updateFile(
+            fileId: targetId,
+            localFile: localFile,
+          ),
         );
 
       case SyncActionType.deleteFile:

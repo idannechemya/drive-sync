@@ -11,6 +11,7 @@ class SettingsService {
       : _secureStorage = secureStorage ?? const FlutterSecureStorage();
 
   static const _kLocalFolder = 'drivesync_local_folder';
+  static const _kLocalFolderLabel = 'drivesync_local_folder_label';
   static const _kDriveFolderId = 'drivesync_drive_folder_id';
   static const _kDriveFolderName = 'drivesync_drive_folder_name';
   static const _kDesktopClientId = 'drivesync_desktop_client_id';
@@ -41,6 +42,7 @@ class SettingsService {
 
     return SyncConfig(
       localFolderPath: prefs.getString(_kLocalFolder),
+      localFolderLabel: prefs.getString(_kLocalFolderLabel),
       driveFolderId: prefs.getString(_kDriveFolderId),
       driveFolderName: prefs.getString(_kDriveFolderName),
       desktopClientId: (storedClientId != null && storedClientId.isNotEmpty)
@@ -68,6 +70,12 @@ class SettingsService {
       await prefs.setString(_kLocalFolder, config.localFolderPath!);
     } else {
       await prefs.remove(_kLocalFolder);
+    }
+
+    if (config.localFolderLabel != null) {
+      await prefs.setString(_kLocalFolderLabel, config.localFolderLabel!);
+    } else {
+      await prefs.remove(_kLocalFolderLabel);
     }
 
     if (config.driveFolderId != null) {

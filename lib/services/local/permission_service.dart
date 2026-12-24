@@ -1,34 +1,30 @@
 import 'dart:io';
 
-import 'package:permission_handler/permission_handler.dart';
+import 'android_saf_service.dart';
+import 'local_fs_service.dart';
 
-/// Handles storage permissions required on Android 11+ to mirror arbitrary
-/// user folders via direct filesystem access. No-op on Windows.
+/// Checks whether the selected sync folder is accessible.
+///
+/// On Android (including GrapheneOS), access is granted per-folder via the
+/// native Storage Access Framework (SAF) folder picker — no "All files access"
+/// or Storage Scopes configuration is required.
 class StoragePermissionService {
-  const StoragePermissionService();
+  const StoragePermissionService({AndroidSafBridge? safBridge})
+      : _saf = safBridge ?? const AndroidSafBridge();
 
-  Future<bool> hasFolderAccess() async {
+  final AndroidSafBridge _saf;
+
+  Future<bool> hasFolderAccess({String? folderPath}) async {
     if (!Platform.isAndroid) return true;
-    final manage = await Permission.manageExternalStorage.status;
-    if (manage.isGranted) return true;
-    final legacy = await Permission.storage.status;
-    return legacy.isGranted;
+    if (folderPath == null || folderPath.trim().isEmpty) return true;
+    if (!LocalFsService.isSafUri(folderPath)) {
+      // Legacy /storage/emulated/0/... path from v1.0.0 needs re-picking via SAF.
+      return false;
+    }
+    return _saf.hasTreePermission(folderPath);
   }
 
   Future<bool> requestFolderAccess() async {
-    if (!Platform.isAndroid) return true;
-
-    // Android 11+ (API 30+): request All Files Access for arbitrary folders.
-    final manageStatus = await Permission.manageExternalStorage.request();
-    if (manageStatus.isGranted) return true;
-
-    // Fallback for Android 10 and earlier.
-    final storageStatus = await Permission.storage.request();
-    return storageStatus.isGranted;
-  }
-
-  Future<void> openSystemSettings() async {
-    if (!Platform.isAndroid) return;
-    await openAppSettings();
+    return true;
   }
 }

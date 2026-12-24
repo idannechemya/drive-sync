@@ -32,20 +32,40 @@ class AndroidOAuthService extends GoogleAuthService {
     String? androidServerClientId,
   }) {
     if (androidServerClientId != null) {
-      _serverClientId = androidServerClientId.trim();
+      _serverClientId = _sanitizeClientId(androidServerClientId);
     }
+  }
+
+  static String _sanitizeClientId(String raw) {
+    var cleaned = raw.trim();
+    if (cleaned.startsWith('https://')) {
+      cleaned = cleaned.substring('https://'.length);
+    } else if (cleaned.startsWith('http://')) {
+      cleaned = cleaned.substring('http://'.length);
+    }
+    return cleaned.replaceAll('/', '').trim();
   }
 
   Future<void> _ensureInitialized() async {
     if (_initialized) return;
+    final cleanId = _sanitizeClientId(_serverClientId);
+    if (cleanId.isEmpty) {
+      throw const AuthException(
+        'Open Settings and enter your Web OAuth Client ID under '
+        '"Android Web Server Client ID" first.',
+      );
+    }
     await GoogleSignIn.instance.initialize(
-      serverClientId: _serverClientId.isEmpty ? null : _serverClientId,
+      serverClientId: cleanId,
     );
     _initialized = true;
   }
 
   @override
   Future<AuthUser?> restoreSession() async {
+    if (_sanitizeClientId(_serverClientId).isEmpty) {
+      return null;
+    }
     try {
       await _ensureInitialized();
       final future = GoogleSignIn.instance.attemptLightweightAuthentication();

@@ -2,6 +2,7 @@
 class SyncConfig {
   const SyncConfig({
     this.localFolderPath,
+    this.localFolderLabel,
     this.driveFolderId,
     this.driveFolderName,
     this.desktopClientId = '',
@@ -22,6 +23,7 @@ class SyncConfig {
   ];
 
   final String? localFolderPath;
+  final String? localFolderLabel;
   final String? driveFolderId;
   final String? driveFolderName;
 
@@ -32,8 +34,8 @@ class SyncConfig {
   /// alongside PKCE during token exchange).
   final String desktopClientSecret;
 
-  /// Optional Web OAuth 2.0 Client ID used as `serverClientId` for Android
-  /// Credential Manager if required by the user's Google Cloud setup.
+  /// Web OAuth 2.0 Client ID used as `serverClientId` for Android
+  /// Credential Manager.
   final String androidServerClientId;
 
   /// If true, Push deletions move Drive items to Trash instead of permanently
@@ -49,6 +51,13 @@ class SyncConfig {
   bool get hasLocalFolder =>
       localFolderPath != null && localFolderPath!.trim().isNotEmpty;
 
+  String get localFolderDisplayName {
+    if (localFolderLabel != null && localFolderLabel!.trim().isNotEmpty) {
+      return localFolderLabel!;
+    }
+    return localFolderPath ?? '';
+  }
+
   bool get hasDriveFolder =>
       driveFolderId != null && driveFolderId!.trim().isNotEmpty;
 
@@ -56,6 +65,7 @@ class SyncConfig {
 
   SyncConfig copyWith({
     String? localFolderPath,
+    String? localFolderLabel,
     bool clearLocalFolder = false,
     String? driveFolderId,
     String? driveFolderName,
@@ -71,6 +81,8 @@ class SyncConfig {
     return SyncConfig(
       localFolderPath:
           clearLocalFolder ? null : (localFolderPath ?? this.localFolderPath),
+      localFolderLabel:
+          clearLocalFolder ? null : (localFolderLabel ?? this.localFolderLabel),
       driveFolderId:
           clearDriveFolder ? null : (driveFolderId ?? this.driveFolderId),
       driveFolderName:

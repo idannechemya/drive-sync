@@ -428,33 +428,33 @@ class _FolderPairCard extends StatelessWidget {
               iconColor: AppTheme.pushAccent,
               label: 'Local Folder',
               value: cfg.hasLocalFolder
-                  ? cfg.localFolderPath!
+                  ? cfg.localFolderDisplayName
                   : 'Not selected yet',
               isPlaceholder: !cfg.hasLocalFolder,
               buttonLabel: cfg.hasLocalFolder ? 'Change' : 'Pick Folder',
               onPressed: busy ? null : controller.pickLocalFolder,
             ),
-            if (!controller.hasStoragePermission) ...[
+            if (cfg.hasLocalFolder && !controller.hasStoragePermission) ...[
               const SizedBox(height: 8),
               Row(
                 children: [
                   const Icon(
-                    Icons.lock_open_rounded,
+                    Icons.folder_open_rounded,
                     size: 16,
                     color: AppTheme.updateColor,
                   ),
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      'Android needs "All files access" permission to sync local folders.',
+                      'Tap Change to select this folder with Android\'s folder picker (no special permissions needed).',
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: AppTheme.updateColor,
                       ),
                     ),
                   ),
                   TextButton(
-                    onPressed: controller.ensureStoragePermission,
-                    child: const Text('Grant'),
+                    onPressed: busy ? null : controller.pickLocalFolder,
+                    child: const Text('Select'),
                   ),
                 ],
               ),
