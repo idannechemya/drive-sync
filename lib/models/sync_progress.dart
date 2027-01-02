@@ -1,3 +1,4 @@
+import 'sync_baseline.dart';
 import 'sync_plan.dart';
 
 enum SyncPhase {
@@ -95,24 +96,32 @@ class SyncResult {
     required this.direction,
     required this.succeededActions,
     required this.failedActions,
+    required this.conflictsResolved,
     required this.totalBytesTransferred,
     required this.cancelled,
     required this.errors,
     required this.duration,
+    this.updatedBaseline,
   });
 
   final SyncDirection direction;
   final int succeededActions;
   final int failedActions;
+  final int conflictsResolved;
   final int totalBytesTransferred;
   final bool cancelled;
   final List<String> errors;
   final Duration duration;
+  final SyncBaseline? updatedBaseline;
 
   bool get isSuccess => !cancelled && errors.isEmpty;
 
   String toSummaryString() {
-    final verb = direction == SyncDirection.push ? 'Pushed' : 'Pulled';
+    final verb = switch (direction) {
+      SyncDirection.push => 'Pushed',
+      SyncDirection.pull => 'Pulled',
+      SyncDirection.bidirectional => 'Synced',
+    };
     if (cancelled) {
       return '$verb cancelled after $succeededActions changes';
     }
@@ -122,6 +131,9 @@ class SyncResult {
     if (succeededActions == 0) {
       return 'Already in sync';
     }
-    return '$verb $succeededActions change${succeededActions == 1 ? '' : 's'}';
+    final conflictSuffix = conflictsResolved > 0
+        ? ' ($conflictsResolved conflict${conflictsResolved == 1 ? '' : 's'} kept)'
+        : '';
+    return '$verb $succeededActions change${succeededActions == 1 ? '' : 's'}$conflictSuffix';
   }
 }

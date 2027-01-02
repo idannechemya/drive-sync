@@ -2,11 +2,13 @@ import 'dart:io';
 
 import 'package:drive_sync/app.dart';
 import 'package:drive_sync/models/file_entry.dart';
+import 'package:drive_sync/models/sync_baseline.dart';
 import 'package:drive_sync/models/sync_config.dart';
 import 'package:drive_sync/services/auth/auth_service.dart';
 import 'package:drive_sync/services/local/local_fs_service.dart';
 import 'package:drive_sync/services/local/permission_service.dart';
 import 'package:drive_sync/services/settings_service.dart';
+import 'package:drive_sync/services/sync/baseline_store.dart';
 import 'package:drive_sync/state/sync_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -21,6 +23,27 @@ class _InMemorySettingsService extends SettingsService {
   @override
   Future<void> save(SyncConfig config) async {
     _stored = config;
+  }
+}
+
+class _InMemoryBaselineStore extends BaselineStore {
+  SyncBaseline? _stored;
+
+  @override
+  Future<SyncBaseline> load({
+    required String localRoot,
+    required String driveFolderId,
+  }) async {
+    return _stored ??
+        SyncBaseline.empty(
+          localRoot: localRoot,
+          driveFolderId: driveFolderId,
+        );
+  }
+
+  @override
+  Future<void> save(SyncBaseline baseline) async {
+    _stored = baseline;
   }
 }
 
@@ -69,8 +92,6 @@ class _AlwaysGrantedPermissions extends StoragePermissionService {
   Future<bool> requestFolderAccess() async => true;
 }
 
-/// Pure in-memory LocalFsService so widget tests never block on real dart:io
-/// inside Flutter's fakeAsync zone.
 class _FakeLocalFsService extends LocalFsService {
   _FakeLocalFsService(this.entries);
 
@@ -84,6 +105,15 @@ class _FakeLocalFsService extends LocalFsService {
     void Function(String status)? onStatus,
   }) async {
     return Map<String, FileEntry>.from(entries);
+  }
+
+  @override
+  Future<T> withReadableFile<T>(
+    String rootPath,
+    String relativePath,
+    Future<T> Function(File file) action,
+  ) async {
+    return action(File(relativePath));
   }
 }
 
@@ -110,7 +140,7 @@ class _UiFakeDriveService extends InMemoryDriveService {
 }
 
 void main() {
-  testWidgets('Full Push preview and confirmation flow works in UI',
+  testWidgets('Full 2-way Smart Sync preview and confirmation flow works in UI',
       (WidgetTester tester) async {
     final fakeAuth = _FakeAuthService();
     final fakeDrive = _UiFakeDriveService();
@@ -127,8 +157,10 @@ void main() {
       settingsService: _InMemorySettingsService(),
       authService: fakeAuth,
       localFs: fakeLocalFs,
+      baselineStore: _InMemoryBaselineStore(),
       permissionService: const _AlwaysGrantedPermissions(),
       driveServiceFactory: (_) => fakeDrive,
+      enableAutoSyncScheduler: false,
     );
 
     await tester.pumpWidget(DriveSyncApp(controller: controller));
@@ -152,21 +184,22 @@ void main() {
 
     expect(find.text('My Drive / SyncBox'), findsOneWidget);
 
-    // Tap Push to Drive -> opens SyncPreviewScreen
-    await tester.tap(find.text('Push to Drive'));
+    // Tap Sync Now (2-Way) -> opens Smart Sync Preview
+    await tester.scrollUntilVisible(find.text('Sync Now (2-Way)'), 200);
+    await tester.tap(find.text('Sync Now (2-Way)'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Push Preview'), findsOneWidget);
+    expect(find.text('Smart Sync Preview'), findsOneWidget);
     expect(find.text('notes.txt'), findsOneWidget);
-    expect(find.text('Confirm Push (1)'), findsOneWidget);
+    expect(find.text('Confirm Sync (1)'), findsOneWidget);
 
-    // Confirm Push -> executes and returns to HomeScreen with summary
-    await tester.tap(find.text('Confirm Push (1)'));
+    // Confirm Sync -> executes and returns to HomeScreen with summary
+    await tester.tap(find.text('Confirm Sync (1)'));
     await tester.pumpAndSettle();
 
     expect(fakeDrive.uploadedCount, 1);
-    expect(controller.config.lastSyncSummary, 'Pushed 1 change');
-    await tester.scrollUntilVisible(find.text('Pushed 1 change'), 200);
-    expect(find.text('Pushed 1 change'), findsOneWidget);
+    expect(controller.config.lastSyncSummary, 'Synced 1 change');
+    await tester.scrollUntilVisible(find.text('Synced 1 change'), 200);
+    expect(find.text('Synced 1 change'), findsOneWidget);
   });
 }

@@ -5,9 +5,9 @@ import '../../utils/formatters.dart';
 import '../theme/app_theme.dart';
 import '../widgets/diff_item_tile.dart';
 
-enum _DiffFilter { all, add, update, delete }
+enum _DiffFilter { all, add, update, conflict, delete }
 
-/// Full mirror diff preview shown before any Push or Pull writes happen.
+/// Full diff preview shown before any Smart Sync, Push, or Pull writes happen.
 class SyncPreviewScreen extends StatefulWidget {
   const SyncPreviewScreen({
     super.key,
@@ -34,15 +34,13 @@ class _SyncPreviewScreenState extends State<SyncPreviewScreen> {
       case _DiffFilter.all:
         return widget.plan.actions;
       case _DiffFilter.add:
-        return widget.plan.actions
-            .where((a) =>
-                a.type == SyncActionType.addFile ||
-                a.type == SyncActionType.createDir)
-            .toList();
+        return widget.plan.actions.where((a) => a.isAddition).toList();
       case _DiffFilter.update:
         return widget.plan.actions
-            .where((a) => a.type == SyncActionType.updateFile)
+            .where((a) => a.isUpdate && !a.isConflict)
             .toList();
+      case _DiffFilter.conflict:
+        return widget.plan.actions.where((a) => a.isConflict).toList();
       case _DiffFilter.delete:
         return widget.plan.actions.where((a) => a.isDeletion).toList();
     }
@@ -53,19 +51,52 @@ class _SyncPreviewScreenState extends State<SyncPreviewScreen> {
     final plan = widget.plan;
     final theme = Theme.of(context);
     final isPush = plan.direction == SyncDirection.push;
-    final accent = isPush ? AppTheme.pushAccent : AppTheme.pullAccent;
+    final isBidirectional = plan.direction == SyncDirection.bidirectional;
+    final accent = isBidirectional
+        ? const Color(0xFF4F46E5)
+        : (isPush ? AppTheme.pushAccent : AppTheme.pullAccent);
     final filtered = _filteredActions;
 
+    final titleText = switch (plan.direction) {
+      SyncDirection.bidirectional => 'Smart Sync Preview',
+      SyncDirection.push => 'Force Push Preview',
+      SyncDirection.pull => 'Force Pull Preview',
+    };
+
+    final badgeText = switch (plan.direction) {
+      SyncDirection.bidirectional => 'LOCAL ⇄ GOOGLE DRIVE (3-WAY)',
+      SyncDirection.push => 'LOCAL → GOOGLE DRIVE',
+      SyncDirection.pull => 'GOOGLE DRIVE → LOCAL',
+    };
+
+    final badgeIcon = switch (plan.direction) {
+      SyncDirection.bidirectional => Icons.sync_rounded,
+      SyncDirection.push => Icons.cloud_upload_rounded,
+      SyncDirection.pull => Icons.cloud_download_rounded,
+    };
+
+    final subtitleText = switch (plan.direction) {
+      SyncDirection.bidirectional =>
+        'Merges changes in both directions between your device and "${widget.driveFolderName}".',
+      SyncDirection.push =>
+        'Google Drive ("${widget.driveFolderName}") will be mirrored to match your local folder.',
+      SyncDirection.pull =>
+        'Your local folder will be mirrored to match Google Drive ("${widget.driveFolderName}").',
+    };
+
+    final confirmLabel = switch (plan.direction) {
+      SyncDirection.bidirectional => 'Confirm Sync (${plan.actions.length})',
+      SyncDirection.push => 'Confirm Push (${plan.actions.length})',
+      SyncDirection.pull => 'Confirm Pull (${plan.actions.length})',
+    };
+
     return Scaffold(
-      appBar: AppBar(
-        title: Text(isPush ? 'Push Preview' : 'Pull Preview'),
-      ),
+      appBar: AppBar(title: Text(titleText)),
       body: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 820),
           child: Column(
             children: [
-              // Direction & summary header
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
                 child: Card(
@@ -88,18 +119,10 @@ class _SyncPreviewScreenState extends State<SyncPreviewScreen> {
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  Icon(
-                                    isPush
-                                        ? Icons.cloud_upload_rounded
-                                        : Icons.cloud_download_rounded,
-                                    size: 16,
-                                    color: accent,
-                                  ),
+                                  Icon(badgeIcon, size: 16, color: accent),
                                   const SizedBox(width: 6),
                                   Text(
-                                    isPush
-                                        ? 'LOCAL → GOOGLE DRIVE'
-                                        : 'GOOGLE DRIVE → LOCAL',
+                                    badgeText,
                                     style: TextStyle(
                                       fontSize: 11,
                                       fontWeight: FontWeight.w700,
@@ -121,9 +144,7 @@ class _SyncPreviewScreenState extends State<SyncPreviewScreen> {
                         ),
                         const SizedBox(height: 10),
                         Text(
-                          isPush
-                              ? 'Google Drive ("${widget.driveFolderName}") will be mirrored to match your local folder.'
-                              : 'Your local folder will be mirrored to match Google Drive ("${widget.driveFolderName}").',
+                          subtitleText,
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: theme.colorScheme.onSurfaceVariant,
                           ),
@@ -133,15 +154,31 @@ class _SyncPreviewScreenState extends State<SyncPreviewScreen> {
                           spacing: 8,
                           runSpacing: 8,
                           children: [
-                            _StatChip(
-                              label:
-                                  '+${plan.addCount} ${isPush ? 'upload' : 'download'}',
-                              color: AppTheme.addColor,
-                            ),
-                            _StatChip(
-                              label: '~${plan.updateCount} update',
-                              color: AppTheme.updateColor,
-                            ),
+                            if (isBidirectional) ...[
+                              _StatChip(
+                                label: '↑ ${plan.uploadCount} upload',
+                                color: AppTheme.pushAccent,
+                              ),
+                              _StatChip(
+                                label: '↓ ${plan.downloadCount} download',
+                                color: AppTheme.pullAccent,
+                              ),
+                              if (plan.conflictCount > 0)
+                                _StatChip(
+                                  label: '⚡ ${plan.conflictCount} conflict',
+                                  color: const Color(0xFF9333EA),
+                                ),
+                            ] else ...[
+                              _StatChip(
+                                label:
+                                    '+${plan.addCount} ${isPush ? 'upload' : 'download'}',
+                                color: AppTheme.addColor,
+                              ),
+                              _StatChip(
+                                label: '~${plan.updateCount} update',
+                                color: AppTheme.updateColor,
+                              ),
+                            ],
                             _StatChip(
                               label: '-${plan.totalDeleteCount} delete',
                               color: AppTheme.deleteColor,
@@ -152,6 +189,28 @@ class _SyncPreviewScreenState extends State<SyncPreviewScreen> {
                             ),
                           ],
                         ),
+                        if (plan.conflictCount > 0) ...[
+                          const SizedBox(height: 10),
+                          Row(
+                            children: [
+                              const Icon(
+                                Icons.call_split_rounded,
+                                size: 17,
+                                color: Color(0xFF9333EA),
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  '${plan.conflictCount} offline conflict(s) detected and will be resolved according to your Conflict Strategy in Settings.',
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: const Color(0xFF9333EA),
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
                         if (plan.totalDeleteCount > 0) ...[
                           const SizedBox(height: 10),
                           Row(
@@ -168,7 +227,7 @@ class _SyncPreviewScreenState extends State<SyncPreviewScreen> {
                                       ? (widget.trashOnDriveDelete
                                           ? '${plan.totalDeleteCount} item(s) on Drive will be moved to Google Drive Trash.'
                                           : '${plan.totalDeleteCount} item(s) on Drive will be permanently deleted.')
-                                      : '${plan.totalDeleteCount} local item(s) not on Drive will be permanently deleted from disk.',
+                                      : '${plan.totalDeleteCount} item(s) will be deleted (${widget.trashOnDriveDelete ? 'Drive deletes go to Trash' : 'permanent'}).',
                                   style: theme.textTheme.bodySmall?.copyWith(
                                     color: AppTheme.deleteColor,
                                     fontWeight: FontWeight.w500,
@@ -183,7 +242,6 @@ class _SyncPreviewScreenState extends State<SyncPreviewScreen> {
                   ),
                 ),
               ),
-
               if (plan.warnings.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
@@ -218,7 +276,6 @@ class _SyncPreviewScreenState extends State<SyncPreviewScreen> {
                     ),
                   ),
                 ),
-
               if (!plan.isEmpty)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
@@ -244,6 +301,11 @@ class _SyncPreviewScreenState extends State<SyncPreviewScreen> {
                           value: _DiffFilter.update,
                           label: Text('Update (${plan.updateCount})'),
                         ),
+                        if (plan.conflictCount > 0)
+                          ButtonSegment(
+                            value: _DiffFilter.conflict,
+                            label: Text('Conflicts (${plan.conflictCount})'),
+                          ),
                         ButtonSegment(
                           value: _DiffFilter.delete,
                           label: Text('Delete (${plan.totalDeleteCount})'),
@@ -252,7 +314,6 @@ class _SyncPreviewScreenState extends State<SyncPreviewScreen> {
                     ),
                   ),
                 ),
-
               Expanded(
                 child: plan.isEmpty
                     ? Center(
@@ -301,7 +362,6 @@ class _SyncPreviewScreenState extends State<SyncPreviewScreen> {
                             ),
                           ),
               ),
-
               SafeArea(
                 top: false,
                 child: Container(
@@ -327,22 +387,15 @@ class _SyncPreviewScreenState extends State<SyncPreviewScreen> {
                           flex: 2,
                           child: FilledButton.icon(
                             style: FilledButton.styleFrom(
-                              backgroundColor: plan.totalDeleteCount > 0
+                              backgroundColor: plan.totalDeleteCount > 0 &&
+                                      !isBidirectional
                                   ? AppTheme.deleteColor
                                   : accent,
                               padding: const EdgeInsets.symmetric(vertical: 14),
                             ),
                             onPressed: () => Navigator.of(context).pop(true),
-                            icon: Icon(
-                              isPush
-                                  ? Icons.cloud_upload_rounded
-                                  : Icons.cloud_download_rounded,
-                            ),
-                            label: Text(
-                              isPush
-                                  ? 'Confirm Push (${plan.actions.length})'
-                                  : 'Confirm Pull (${plan.actions.length})',
-                            ),
+                            icon: Icon(badgeIcon),
+                            label: Text(confirmLabel),
                           ),
                         ),
                       ],

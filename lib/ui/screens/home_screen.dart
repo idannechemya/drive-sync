@@ -168,12 +168,23 @@ class HomeScreen extends StatelessWidget {
                           controller: controller,
                           onPickDrive: () => _pickDriveFolder(context),
                         ),
+                        const SizedBox(height: 14),
+
+                        // 3. Auto Sync Quick Card
+                        _AutoSyncCard(
+                          controller: controller,
+                          onOpenSettings: () => _openSettings(context),
+                        ),
                         const SizedBox(height: 18),
 
-                        // 3. Primary Push & Pull Actions
+                        // 4. Primary Smart 3-Way Sync + Force Push/Pull
                         _SyncActionDeck(
                           canSync: controller.canSync,
                           isBusy: progress.isBusy,
+                          onSmartSync: () => _startPreviewAndSync(
+                            context,
+                            SyncDirection.bidirectional,
+                          ),
                           onPush: () => _startPreviewAndSync(
                             context,
                             SyncDirection.push,
@@ -184,7 +195,7 @@ class HomeScreen extends StatelessWidget {
                           ),
                         ),
 
-                        // 4. Live Progress or Last Sync Summary
+                        // 5. Live Progress or Last Sync Summary
                         if (progress.phase != SyncPhase.idle) ...[
                           const SizedBox(height: 18),
                           SyncProgressCard(
@@ -322,11 +333,11 @@ class _AccountCard extends StatelessWidget {
                       Text(
                         user != null
                             ? user.email
-                            : 'Sign in to connect your Google Drive sync folder.',
+                            : 'Browser Sign-In with saved refresh token (works offline & in background).',
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: theme.colorScheme.onSurfaceVariant,
                         ),
-                        maxLines: 1,
+                        maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                       ),
                     ],
@@ -357,7 +368,7 @@ class _AccountCard extends StatelessWidget {
                   ),
               ],
             ),
-            if (user == null && controller.needsDesktopOAuthConfig) ...[
+            if (user == null && controller.needsOAuthConfig) ...[
               const SizedBox(height: 12),
               Container(
                 padding: const EdgeInsets.all(12),
@@ -376,7 +387,7 @@ class _AccountCard extends StatelessWidget {
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        'First time on Windows? Add your Google Desktop OAuth Client ID in Settings before signing in.',
+                        'First time on this device? Enter your Google Desktop OAuth Client ID & Secret in Settings.',
                         style: theme.textTheme.bodySmall,
                       ),
                     ),
@@ -388,6 +399,96 @@ class _AccountCard extends StatelessWidget {
                 ),
               ),
             ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _AutoSyncCard extends StatelessWidget {
+  const _AutoSyncCard({
+    required this.controller,
+    required this.onOpenSettings,
+  });
+
+  final SyncController controller;
+  final VoidCallback onOpenSettings;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cfg = controller.config;
+    final isAndroid = !kIsWeb && Platform.isAndroid;
+    final interval = isAndroid && cfg.autoSyncIntervalMinutes < 15
+        ? 15
+        : cfg.autoSyncIntervalMinutes;
+
+    final statusSubtitle = cfg.autoSyncEnabled
+        ? (controller.autoSyncNote ??
+            (isAndroid
+                ? 'Active • Every ${interval}m${cfg.autoSyncWifiOnly ? ' (Wi-Fi)' : ''} + on app open'
+                : 'Active • Watching folder + Drive check every ${interval}m'))
+        : 'Off • Sync manually or enable background 3-way auto sync';
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        child: Row(
+          children: [
+            Container(
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                color: (cfg.autoSyncEnabled
+                        ? AppTheme.addColor
+                        : theme.colorScheme.onSurfaceVariant)
+                    .withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Icon(
+                cfg.autoSyncEnabled
+                    ? Icons.autorenew_rounded
+                    : Icons.sync_disabled_rounded,
+                size: 20,
+                color: cfg.autoSyncEnabled
+                    ? AppTheme.addColor
+                    : theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: onOpenSettings,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Auto Sync & Conflict Protection',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      statusSubtitle,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Switch(
+              value: cfg.autoSyncEnabled,
+              onChanged: controller.progress.isBusy
+                  ? null
+                  : (v) => controller.toggleAutoSync(v),
+            ),
           ],
         ),
       ),
@@ -476,7 +577,7 @@ class _FolderPairCard extends StatelessWidget {
                         ),
                         const SizedBox(width: 4),
                         Text(
-                          'Manual Push / Pull Mirror',
+                          '3-Way Smart Sync + Conflict Guard',
                           style: theme.textTheme.labelSmall?.copyWith(
                             color: theme.colorScheme.onSurfaceVariant,
                           ),
@@ -579,55 +680,61 @@ class _SyncActionDeck extends StatelessWidget {
   const _SyncActionDeck({
     required this.canSync,
     required this.isBusy,
+    required this.onSmartSync,
     required this.onPush,
     required this.onPull,
   });
 
   final bool canSync;
   final bool isBusy;
+  final VoidCallback onSmartSync;
   final VoidCallback onPush;
   final VoidCallback onPull;
 
   @override
   Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final stackVertically = constraints.maxWidth < 460;
-        final pushBtn = _ActionButtonCard(
-          title: 'Push to Drive',
-          subtitle: 'Mirror Local → Google Drive',
-          icon: Icons.cloud_upload_rounded,
-          color: AppTheme.pushAccent,
-          enabled: canSync && !isBusy,
-          onTap: onPush,
-        );
-        final pullBtn = _ActionButtonCard(
-          title: 'Pull from Drive',
-          subtitle: 'Mirror Google Drive → Local',
-          icon: Icons.cloud_download_rounded,
-          color: AppTheme.pullAccent,
-          enabled: canSync && !isBusy,
-          onTap: onPull,
-        );
-
-        if (stackVertically) {
-          return Column(
-            children: [
-              pushBtn,
-              const SizedBox(height: 12),
-              pullBtn,
-            ],
-          );
-        }
-
-        return Row(
+    final enabled = canSync && !isBusy;
+    return Column(
+      children: [
+        // Primary hero button: Smart 3-Way Sync
+        _ActionButtonCard(
+          title: 'Sync Now (2-Way)',
+          subtitle: 'Merges offline edits safely & keeps conflict copies',
+          icon: Icons.sync_rounded,
+          color: const Color(0xFF4F46E5),
+          enabled: enabled,
+          onTap: onSmartSync,
+        ),
+        const SizedBox(height: 12),
+        // Secondary force mirror controls
+        Row(
           children: [
-            Expanded(child: pushBtn),
-            const SizedBox(width: 14),
-            Expanded(child: pullBtn),
+            Expanded(
+              child: OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                  foregroundColor: AppTheme.pushAccent,
+                ),
+                onPressed: enabled ? onPush : null,
+                icon: const Icon(Icons.cloud_upload_outlined, size: 18),
+                label: const Text('Push to Drive'),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                  foregroundColor: AppTheme.pullAccent,
+                ),
+                onPressed: enabled ? onPull : null,
+                icon: const Icon(Icons.cloud_download_outlined, size: 18),
+                label: const Text('Pull from Drive'),
+              ),
+            ),
           ],
-        );
-      },
+        ),
+      ],
     );
   }
 }

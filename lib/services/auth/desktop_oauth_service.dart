@@ -19,7 +19,7 @@ class DesktopOAuthService extends GoogleAuthService {
     String clientSecret = OAuthDefaults.desktopClientSecret,
     FlutterSecureStorage? secureStorage,
     http.Client? httpClient,
-  })  : _clientId = clientId.trim(),
+  })  : _clientId = _sanitizeClientId(clientId),
         _clientSecret = clientSecret.trim(),
         _storage = secureStorage ?? const FlutterSecureStorage(),
         _http = httpClient ?? http.Client();
@@ -42,6 +42,16 @@ class DesktopOAuthService extends GoogleAuthService {
   String? _refreshToken;
   DateTime? _expiry;
 
+  static String _sanitizeClientId(String raw) {
+    var cleaned = raw.trim();
+    if (cleaned.startsWith('https://')) {
+      cleaned = cleaned.substring('https://'.length);
+    } else if (cleaned.startsWith('http://')) {
+      cleaned = cleaned.substring('http://'.length);
+    }
+    return cleaned.replaceAll('/', '').trim();
+  }
+
   @override
   AuthUser? get currentUser => _currentUser;
 
@@ -51,7 +61,7 @@ class DesktopOAuthService extends GoogleAuthService {
     String? desktopClientSecret,
     String? androidServerClientId,
   }) {
-    if (desktopClientId != null) _clientId = desktopClientId.trim();
+    if (desktopClientId != null) _clientId = _sanitizeClientId(desktopClientId);
     if (desktopClientSecret != null) _clientSecret = desktopClientSecret.trim();
   }
 
@@ -89,8 +99,8 @@ class DesktopOAuthService extends GoogleAuthService {
   Future<AuthUser> signIn() async {
     if (_clientId.isEmpty) {
       throw const AuthException(
-        'Desktop OAuth Client ID is not configured. Open Settings and enter '
-        'your Google Cloud Desktop OAuth Client ID (and Client Secret).',
+        'OAuth Client ID is not configured. Open Settings and enter your '
+        'Google Cloud Desktop OAuth Client ID and Client Secret.',
       );
     }
 
@@ -276,6 +286,15 @@ class DesktopOAuthService extends GoogleAuthService {
     if (response.statusCode != 200) {
       final desc = jsonMap['error_description'] ?? jsonMap['error'] ?? response.body;
       throw AuthException('Token exchange failed: $desc');
+    }
+
+    final grantedScope = (jsonMap['scope'] as String?) ?? '';
+    if (grantedScope.isNotEmpty &&
+        !grantedScope.contains('https://www.googleapis.com/auth/drive')) {
+      throw const AuthException(
+        'Google Drive permission was not granted. Please tap Sign in again and '
+        'check the box allowing access to your Google Drive files.',
+      );
     }
 
     _accessToken = jsonMap['access_token'] as String?;

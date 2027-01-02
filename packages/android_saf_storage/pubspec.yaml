@@ -1,0 +1,19 @@
+name: android_saf_storage
+description: Local Android Storage Access Framework (SAF) plugin supporting both foreground and WorkManager background isolates.
+version: 1.0.0
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+  flutter: '>=3.24.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.drivesync.saf
+        pluginClass: AndroidSafPlugin

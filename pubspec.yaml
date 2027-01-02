@@ -44,7 +44,10 @@ dependencies:
   flutter_secure_storage: ^11.2.0
   file_picker: ^13.6.3
   url_launcher: ^6.3.3
-  google_sign_in: ^7.2.0
+  path_provider: ^2.1.7
+  workmanager: ^0.10.11
+  android_saf_storage:
+    path: packages/android_saf_storage
 dev_dependencies:
   flutter_test:
     sdk: flutter

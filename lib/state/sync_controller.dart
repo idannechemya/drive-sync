@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 
 import '../models/file_entry.dart';
+import '../models/sync_baseline.dart';
 import '../models/sync_config.dart';
 import '../models/sync_plan.dart';
 import '../models/sync_progress.dart';
@@ -16,15 +17,18 @@ import '../services/local/ignore_matcher.dart';
 import '../services/local/local_fs_service.dart';
 import '../services/local/permission_service.dart';
 import '../services/settings_service.dart';
+import '../services/sync/auto_sync_scheduler.dart';
+import '../services/sync/baseline_store.dart';
 import '../services/sync/diff_engine.dart';
 import '../services/sync/sync_executor.dart';
+import '../services/sync/three_way_diff_engine.dart';
 
 typedef DriveServiceFactory = DriveStorageService Function(
   GoogleAuthService authService,
 );
 
-/// Top-level application state orchestrating auth, folder selection,
-/// diff previewing, and Push/Pull execution.
+/// Top-level application state orchestrating Browser OAuth, folder selection,
+/// 3-way sync + offline conflict preview, manual Push/Pull, and Auto Sync.
 class SyncController extends ChangeNotifier {
   SyncController({
     SettingsService? settingsService,
@@ -33,7 +37,10 @@ class SyncController extends ChangeNotifier {
     AndroidSafBridge? safBridge,
     StoragePermissionService? permissionService,
     MirrorDiffEngine? diffEngine,
+    ThreeWayDiffEngine? threeWayDiffEngine,
+    BaselineStore? baselineStore,
     DriveServiceFactory? driveServiceFactory,
+    bool enableAutoSyncScheduler = true,
   })  : _settingsService = settingsService ?? SettingsService(),
         _authServiceOverride = authService,
         _safBridge = safBridge ?? const AndroidSafBridge(),
@@ -44,7 +51,14 @@ class SyncController extends ChangeNotifier {
               safBridge: safBridge ?? const AndroidSafBridge(),
             ),
         _diffEngine = diffEngine ?? const MirrorDiffEngine(),
-        _driveServiceFactory = driveServiceFactory ?? _defaultDriveFactory;
+        _threeWayDiffEngine = threeWayDiffEngine ?? const ThreeWayDiffEngine(),
+        _baselineStore = baselineStore ?? const BaselineStore(),
+        _driveServiceFactory = driveServiceFactory ?? _defaultDriveFactory {
+    _autoSyncScheduler = AutoSyncScheduler(
+      onTriggerAutoSync: runAutoSyncNow,
+      enablePlatformWorkmanager: enableAutoSyncScheduler,
+    );
+  }
 
   static DriveStorageService _defaultDriveFactory(GoogleAuthService auth) {
     return GoogleDriveService(
@@ -58,7 +72,11 @@ class SyncController extends ChangeNotifier {
   final LocalFsService _localFs;
   final StoragePermissionService _permissionService;
   final MirrorDiffEngine _diffEngine;
+  final ThreeWayDiffEngine _threeWayDiffEngine;
+  final BaselineStore _baselineStore;
   final DriveServiceFactory _driveServiceFactory;
+
+  late final AutoSyncScheduler _autoSyncScheduler;
 
   GoogleAuthService? _authService;
   DriveStorageService? _driveService;
@@ -67,12 +85,17 @@ class SyncController extends ChangeNotifier {
   AuthUser? _user;
   SyncProgress _progress = const SyncProgress();
   SyncPlan? _pendingPlan;
+  Map<String, FileEntry> _lastLocalSnapshot = const <String, FileEntry>{};
   Map<String, FileEntry> _lastRemoteSnapshot = const <String, FileEntry>{};
+  SyncBaseline? _lastLoadedBaseline;
   SyncResult? _lastResult;
   String? _errorBanner;
+  String? _autoSyncNote;
   bool _initialized = false;
   bool _authBusy = false;
   bool _hasStoragePermission = true;
+  bool _autoSyncRunning = false;
+  DateTime? _lastAutoSyncAttemptAt;
   SyncCancelToken? _cancelToken;
 
   SyncConfig get config => _config;
@@ -82,6 +105,7 @@ class SyncController extends ChangeNotifier {
   SyncPlan? get pendingPlan => _pendingPlan;
   SyncResult? get lastResult => _lastResult;
   String? get errorBanner => _errorBanner;
+  String? get autoSyncNote => _autoSyncNote;
   bool get initialized => _initialized;
   bool get authBusy => _authBusy;
   bool get hasStoragePermission => _hasStoragePermission;
@@ -89,8 +113,18 @@ class SyncController extends ChangeNotifier {
   bool get isDesktopPlatform =>
       !kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
 
-  bool get needsDesktopOAuthConfig =>
-      isDesktopPlatform && _config.desktopClientId.trim().isEmpty;
+  String get deviceTag {
+    if (kIsWeb) return 'web';
+    if (Platform.isAndroid) return 'android';
+    if (Platform.isWindows) return 'windows';
+    if (Platform.isMacOS) return 'macos';
+    if (Platform.isLinux) return 'linux';
+    return 'device';
+  }
+
+  /// Browser OAuth (loopback PKCE + refresh token) uses the Desktop OAuth
+  /// Client ID & Secret on both Windows and Android.
+  bool get needsOAuthConfig => _config.desktopClientId.trim().isEmpty;
 
   bool get canSync =>
       isSignedIn &&
@@ -106,7 +140,6 @@ class SyncController extends ChangeNotifier {
           createPlatformAuthService(
             desktopClientId: _config.desktopClientId,
             desktopClientSecret: _config.desktopClientSecret,
-            androidServerClientId: _config.androidServerClientId,
           );
 
       _hasStoragePermission = await _permissionService.hasFolderAccess(
@@ -118,12 +151,30 @@ class SyncController extends ChangeNotifier {
         _user = restored;
         _rebuildDriveService();
       }
+      await _reconfigureAutoSync();
     } catch (e) {
       _errorBanner = 'Startup warning: $e';
     } finally {
       _initialized = true;
       notifyListeners();
     }
+
+    // Trigger an initial quiet sync on launch if Auto Sync is enabled.
+    if (_config.autoSyncEnabled && canSync) {
+      runAutoSyncNow(reason: 'app startup');
+    }
+  }
+
+  /// Called when the app returns to the foreground (e.g. switching back from
+  /// Obsidian on Android).
+  void onAppResumed() {
+    if (!_initialized || !_config.autoSyncEnabled || !canSync) return;
+    final lastAttempt = _lastAutoSyncAttemptAt;
+    if (lastAttempt != null &&
+        DateTime.now().difference(lastAttempt) < const Duration(seconds: 45)) {
+      return;
+    }
+    runAutoSyncNow(reason: 'app resume');
   }
 
   void _rebuildDriveService() {
@@ -133,6 +184,10 @@ class SyncController extends ChangeNotifier {
     } else {
       _driveService = null;
     }
+  }
+
+  Future<void> _reconfigureAutoSync() async {
+    await _autoSyncScheduler.configure(_config, isSignedIn: isSignedIn);
   }
 
   void clearError() {
@@ -153,10 +208,10 @@ class SyncController extends ChangeNotifier {
       auth.updateCredentials(
         desktopClientId: _config.desktopClientId,
         desktopClientSecret: _config.desktopClientSecret,
-        androidServerClientId: _config.androidServerClientId,
       );
       _user = await auth.signIn();
       _rebuildDriveService();
+      await _reconfigureAutoSync();
     } catch (e) {
       _errorBanner = e.toString();
     } finally {
@@ -176,8 +231,10 @@ class SyncController extends ChangeNotifier {
       await auth.signOut();
       _user = null;
       _pendingPlan = null;
+      _lastLocalSnapshot = const <String, FileEntry>{};
       _lastRemoteSnapshot = const <String, FileEntry>{};
       _rebuildDriveService();
+      await _reconfigureAutoSync();
     } catch (e) {
       _errorBanner = 'Sign-out failed: $e';
     } finally {
@@ -253,6 +310,7 @@ class SyncController extends ChangeNotifier {
       folderPath: trimmed,
     );
     await _settingsService.save(_config);
+    await _reconfigureAutoSync();
     notifyListeners();
   }
 
@@ -286,7 +344,15 @@ class SyncController extends ChangeNotifier {
       driveFolderName: folderName,
     );
     await _settingsService.save(_config);
+    await _reconfigureAutoSync();
     notifyListeners();
+  }
+
+  Future<void> toggleAutoSync(bool enabled) async {
+    await updateSettings(autoSyncEnabled: enabled);
+    if (enabled && canSync) {
+      runAutoSyncNow(reason: 'enabled');
+    }
   }
 
   Future<void> updateSettings({
@@ -295,6 +361,10 @@ class SyncController extends ChangeNotifier {
     String? androidServerClientId,
     bool? trashOnDriveDelete,
     List<String>? ignorePatterns,
+    bool? autoSyncEnabled,
+    int? autoSyncIntervalMinutes,
+    bool? autoSyncWifiOnly,
+    ConflictStrategy? conflictStrategy,
   }) async {
     _config = _config.copyWith(
       desktopClientId: desktopClientId,
@@ -302,18 +372,23 @@ class SyncController extends ChangeNotifier {
       androidServerClientId: androidServerClientId,
       trashOnDriveDelete: trashOnDriveDelete,
       ignorePatterns: ignorePatterns,
+      autoSyncEnabled: autoSyncEnabled,
+      autoSyncIntervalMinutes: autoSyncIntervalMinutes,
+      autoSyncWifiOnly: autoSyncWifiOnly,
+      conflictStrategy: conflictStrategy,
     );
     _authService?.updateCredentials(
       desktopClientId: _config.desktopClientId,
       desktopClientSecret: _config.desktopClientSecret,
-      androidServerClientId: _config.androidServerClientId,
     );
     await _settingsService.save(_config);
+    await _reconfigureAutoSync();
     notifyListeners();
   }
 
-  /// Scans local folder + Google Drive folder and computes a mirror [SyncPlan]
-  /// without modifying any files yet.
+  /// Scans local folder + Google Drive folder and computes a [SyncPlan]
+  /// (Bidirectional 3-way sync, Push mirror, or Pull mirror) without modifying
+  /// any files yet.
   Future<SyncPlan?> prepareSyncPlan(SyncDirection direction) async {
     if (!canSync) return null;
     final drive = _driveService;
@@ -371,23 +446,41 @@ class SyncController extends ChangeNotifier {
       _progress = SyncProgress(
         phase: SyncPhase.diffing,
         direction: direction,
-        statusMessage: 'Computing mirror diff...',
+        statusMessage: direction == SyncDirection.bidirectional
+            ? 'Computing 3-way sync & checking conflicts...'
+            : 'Computing mirror diff...',
       );
       notifyListeners();
 
-      final plan = direction == SyncDirection.push
-          ? _diffEngine.computePushPlan(
-              localEntries: localEntries,
-              remoteEntries: remoteScan.entries,
-              warnings: remoteScan.warnings,
-            )
-          : _diffEngine.computePullPlan(
-              localEntries: localEntries,
-              remoteEntries: remoteScan.entries,
-              warnings: remoteScan.warnings,
-            );
+      final baseline = await _baselineStore.load(
+        localRoot: _config.localFolderPath!,
+        driveFolderId: _config.driveFolderId!,
+      );
 
+      final plan = switch (direction) {
+        SyncDirection.bidirectional => _threeWayDiffEngine.computeSyncPlan(
+            baseline: baseline,
+            localEntries: localEntries,
+            remoteEntries: remoteScan.entries,
+            strategy: _config.conflictStrategy,
+            deviceTag: deviceTag,
+            warnings: remoteScan.warnings,
+          ),
+        SyncDirection.push => _diffEngine.computePushPlan(
+            localEntries: localEntries,
+            remoteEntries: remoteScan.entries,
+            warnings: remoteScan.warnings,
+          ),
+        SyncDirection.pull => _diffEngine.computePullPlan(
+            localEntries: localEntries,
+            remoteEntries: remoteScan.entries,
+            warnings: remoteScan.warnings,
+          ),
+      };
+
+      _lastLocalSnapshot = localEntries;
       _lastRemoteSnapshot = remoteScan.entries;
+      _lastLoadedBaseline = baseline;
       _pendingPlan = plan;
       _progress = const SyncProgress(phase: SyncPhase.idle);
       notifyListeners();
@@ -405,7 +498,8 @@ class SyncController extends ChangeNotifier {
     }
   }
 
-  /// Executes the previously computed [pendingPlan].
+  /// Executes the previously computed [pendingPlan] and saves the updated
+  /// 3-way sync baseline.
   Future<SyncResult?> executePendingPlan() async {
     final plan = _pendingPlan;
     final drive = _driveService;
@@ -415,6 +509,7 @@ class SyncController extends ChangeNotifier {
 
     _errorBanner = null;
     _cancelToken = SyncCancelToken();
+    _autoSyncScheduler.setPaused(true);
 
     final executor = SyncExecutor(
       localFs: _localFs,
@@ -427,6 +522,8 @@ class SyncController extends ChangeNotifier {
         localRootPath: _config.localFolderPath!,
         driveRootFolderId: _config.driveFolderId!,
         remoteEntries: _lastRemoteSnapshot,
+        localEntries: _lastLocalSnapshot,
+        previousBaseline: _lastLoadedBaseline,
         trashOnDriveDelete: _config.trashOnDriveDelete,
         cancelToken: _cancelToken,
         onProgress: (p) {
@@ -434,6 +531,10 @@ class SyncController extends ChangeNotifier {
           notifyListeners();
         },
       );
+
+      if (result.updatedBaseline != null) {
+        await _baselineStore.save(result.updatedBaseline!);
+      }
 
       _lastResult = result;
       _pendingPlan = null;
@@ -459,6 +560,104 @@ class SyncController extends ChangeNotifier {
       return null;
     } finally {
       _cancelToken = null;
+      _autoSyncScheduler.setPaused(false);
+    }
+  }
+
+  /// Runs a non-interactive background 3-way sync (used by desktop watcher,
+  /// periodic poll timer, and app-resume auto sync).
+  Future<void> runAutoSyncNow({required String reason}) async {
+    if (_autoSyncRunning || !canSync) return;
+    final drive = _driveService;
+    if (drive == null) return;
+
+    _autoSyncRunning = true;
+    _lastAutoSyncAttemptAt = DateTime.now();
+    _autoSyncScheduler.setPaused(true);
+    _autoSyncNote = 'Auto-syncing ($reason)...';
+    notifyListeners();
+
+    final matcher = IgnoreMatcher(_config.ignorePatterns);
+    try {
+      final baseline = await _baselineStore.load(
+        localRoot: _config.localFolderPath!,
+        driveFolderId: _config.driveFolderId!,
+      );
+      final localEntries = await _localFs.scanDirectory(
+        _config.localFolderPath!,
+        ignorePatterns: _config.ignorePatterns,
+        shouldIgnore: matcher.shouldIgnore,
+      );
+      final remoteScan = await drive.listTree(
+        _config.driveFolderId!,
+        shouldIgnore: matcher.shouldIgnore,
+      );
+
+      final plan = _threeWayDiffEngine.computeSyncPlan(
+        baseline: baseline,
+        localEntries: localEntries,
+        remoteEntries: remoteScan.entries,
+        strategy: _config.conflictStrategy,
+        deviceTag: deviceTag,
+        warnings: remoteScan.warnings,
+      );
+
+      final executor = SyncExecutor(localFs: _localFs, driveService: drive);
+      if (plan.isEmpty) {
+        if (baseline.isEmpty && localEntries.isNotEmpty) {
+          final res = await executor.execute(
+            plan: plan,
+            localRootPath: _config.localFolderPath!,
+            driveRootFolderId: _config.driveFolderId!,
+            remoteEntries: remoteScan.entries,
+            localEntries: localEntries,
+            previousBaseline: baseline,
+            trashOnDriveDelete: _config.trashOnDriveDelete,
+          );
+          if (res.updatedBaseline != null) {
+            await _baselineStore.save(res.updatedBaseline!);
+          }
+        }
+        _autoSyncNote = 'Up to date ($reason)';
+        notifyListeners();
+        return;
+      }
+
+      final result = await executor.execute(
+        plan: plan,
+        localRootPath: _config.localFolderPath!,
+        driveRootFolderId: _config.driveFolderId!,
+        remoteEntries: remoteScan.entries,
+        localEntries: localEntries,
+        previousBaseline: baseline,
+        trashOnDriveDelete: _config.trashOnDriveDelete,
+        onProgress: (p) {
+          _progress = p;
+          notifyListeners();
+        },
+      );
+
+      if (result.updatedBaseline != null) {
+        await _baselineStore.save(result.updatedBaseline!);
+      }
+
+      _lastResult = result;
+      _autoSyncNote = 'Auto: ${result.toSummaryString()}';
+      _config = _config.copyWith(
+        lastSyncAt: DateTime.now(),
+        lastSyncSummary: 'Auto: ${result.toSummaryString()}',
+      );
+      await _settingsService.save(_config);
+      notifyListeners();
+    } on SocketException {
+      _autoSyncNote = 'Offline — will auto-sync when back online';
+      notifyListeners();
+    } catch (e) {
+      _autoSyncNote = 'Auto-sync paused ($e)';
+      notifyListeners();
+    } finally {
+      _autoSyncRunning = false;
+      _autoSyncScheduler.setPaused(false);
     }
   }
 
@@ -473,6 +672,7 @@ class SyncController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _autoSyncScheduler.dispose();
     _driveService?.dispose();
     super.dispose();
   }

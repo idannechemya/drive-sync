@@ -13,20 +13,30 @@ class DriveSyncApp extends StatefulWidget {
   State<DriveSyncApp> createState() => _DriveSyncAppState();
 }
 
-class _DriveSyncAppState extends State<DriveSyncApp> {
+class _DriveSyncAppState extends State<DriveSyncApp>
+    with WidgetsBindingObserver {
   late final SyncController _controller;
   late final bool _ownsController;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _ownsController = widget.controller == null;
     _controller = widget.controller ?? SyncController();
     _controller.initialize();
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _controller.onAppResumed();
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     if (_ownsController) {
       _controller.dispose();
     }

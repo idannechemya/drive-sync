@@ -2,6 +2,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/sync_config.dart';
+import '../models/sync_plan.dart';
 import 'auth/oauth_config.dart';
 
 /// Persists non-sensitive sync preferences in [SharedPreferences] and OAuth
@@ -19,6 +20,10 @@ class SettingsService {
   static const _kAndroidServerClientId = 'drivesync_android_server_client_id';
   static const _kTrashOnDelete = 'drivesync_trash_on_delete';
   static const _kIgnorePatterns = 'drivesync_ignore_patterns';
+  static const _kAutoSyncEnabled = 'drivesync_auto_sync_enabled';
+  static const _kAutoSyncInterval = 'drivesync_auto_sync_interval_min';
+  static const _kAutoSyncWifiOnly = 'drivesync_auto_sync_wifi_only';
+  static const _kConflictStrategy = 'drivesync_conflict_strategy';
   static const _kLastSyncAt = 'drivesync_last_sync_at';
   static const _kLastSyncSummary = 'drivesync_last_sync_summary';
 
@@ -39,6 +44,7 @@ class SettingsService {
     final storedClientId = prefs.getString(_kDesktopClientId);
     final storedAndroidId = prefs.getString(_kAndroidServerClientId);
     final lastSyncMs = prefs.getInt(_kLastSyncAt);
+    final strategyName = prefs.getString(_kConflictStrategy);
 
     return SyncConfig(
       localFolderPath: prefs.getString(_kLocalFolder),
@@ -54,8 +60,15 @@ class SettingsService {
               ? storedAndroidId
               : OAuthDefaults.androidServerClientId,
       trashOnDriveDelete: prefs.getBool(_kTrashOnDelete) ?? true,
-      ignorePatterns:
-          prefs.getStringList(_kIgnorePatterns) ?? SyncConfig.defaultIgnorePatterns,
+      ignorePatterns: prefs.getStringList(_kIgnorePatterns) ??
+          SyncConfig.defaultIgnorePatterns,
+      autoSyncEnabled: prefs.getBool(_kAutoSyncEnabled) ?? false,
+      autoSyncIntervalMinutes: prefs.getInt(_kAutoSyncInterval) ?? 15,
+      autoSyncWifiOnly: prefs.getBool(_kAutoSyncWifiOnly) ?? true,
+      conflictStrategy: ConflictStrategy.values.firstWhere(
+        (s) => s.name == strategyName,
+        orElse: () => ConflictStrategy.keepBoth,
+      ),
       lastSyncAt: lastSyncMs != null
           ? DateTime.fromMillisecondsSinceEpoch(lastSyncMs)
           : null,
@@ -94,6 +107,10 @@ class SettingsService {
     await prefs.setString(_kAndroidServerClientId, config.androidServerClientId);
     await prefs.setBool(_kTrashOnDelete, config.trashOnDriveDelete);
     await prefs.setStringList(_kIgnorePatterns, config.ignorePatterns);
+    await prefs.setBool(_kAutoSyncEnabled, config.autoSyncEnabled);
+    await prefs.setInt(_kAutoSyncInterval, config.autoSyncIntervalMinutes);
+    await prefs.setBool(_kAutoSyncWifiOnly, config.autoSyncWifiOnly);
+    await prefs.setString(_kConflictStrategy, config.conflictStrategy.name);
 
     if (config.lastSyncAt != null) {
       await prefs.setInt(_kLastSyncAt, config.lastSyncAt!.millisecondsSinceEpoch);
